@@ -257,7 +257,7 @@ mod tests {
         let target = Target::new(2, 2, PixelLayout::Bgr888).unwrap();
         let out = convert(&gif([0, 0]), target).unwrap();
 
-        assert_eq!(out[12], 10, "fps byte is 1000 / DEFAULT_DELAY_MS");
+        assert_eq!(out[16], 10, "fps byte is 1000 / DEFAULT_DELAY_MS");
     }
 
     #[test]

@@ -21,6 +21,16 @@ from the file's own frame delays.
 Prebuilt binaries for Linux, macOS and Windows are attached to each
 [GitHub release](https://github.com/anoldguy/busyshow/releases).
 
+## Firmware
+
+Version 0.3 and later need firmware 1.3 or newer, which plays a new `.anim`
+format, `bicycle1`. On older firmware, use the last version that writes
+`bicycle0`:
+
+```console
+cargo install busyshow --version 0.2.0 --locked
+```
+
 ## The library
 
 The conversion and the `.anim` container live in

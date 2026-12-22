@@ -1,18 +1,24 @@
 //! Decoder for `.anim` files
 
 use crate::anim::{
-    DEFAULT_SECTION, ENCODING_RAW, ENCODING_RLE, EncodeError, FRAME_HEADER_LEN, Frame, HEADER_LEN,
-    SECTION_FIXED_LEN, SIGNATURE, encode,
+    DEFAULT_SECTION, EncodeError, FRAME_HEADER_LEN, Frame, HEADER_LEN, PIXELS_QOI, PIXELS_RAW,
+    PIXELS_RLE, SECTION_FIXED_LEN, SIGNATURE, encode,
 };
 use crate::layout::{PixelLayout, Target};
-use crate::rle;
+use crate::{mask, qoi, rle};
+
+const OLD_SIGNATURE: &[u8] = b"bicycle0";
 
 /// Why a file could not be decoded
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError {
-    /// The file does not start with `bicycle0`
+    /// The file does not start with `bicycle1`
     #[error("not a .anim file: the signature is missing")]
     MissingSignature,
+
+    /// The file is in the `bicycle0` format that firmware before 1.3 played
+    #[error("the file is in the old bicycle0 format, which firmware 1.3 and later cannot play")]
+    OldFormat,
 
     /// The file length disagrees with the header
     #[error("the file is {actual} bytes but its header describes {expected}")]
@@ -96,29 +102,40 @@ pub enum DecodeError {
         expected_offs: u32,
     },
 
-    /// A frame record is longer than the header's maximum encoded length
-    #[error("frame {index} is {len} bytes, but the header allows at most {max} per frame")]
+    /// A frame's encoded pixels are longer than the header's maximum
+    #[error("frame {index} has {len} bytes of pixels, but the header allows at most {max}")]
     FrameTooLong {
         /// Index of the frame
         index: usize,
-        /// Bytes in the record
+        /// Bytes of encoded pixels
         len: u16,
         /// Bytes the header allows
         max: u16,
     },
 
-    /// A frame record is neither raw nor run-length encoded
-    #[error("frame {index} uses unknown encoding {encoding}")]
+    /// A frame's mask is longer than the header's maximum
+    #[error("frame {index} has a mask of {bits} bits, but the header allows at most {max}")]
+    MaskTooLong {
+        /// Index of the frame
+        index: usize,
+        /// Bits in the mask
+        bits: u16,
+        /// Bits the header allows
+        max: u16,
+    },
+
+    /// A frame record's mask or pixels use an encoding the firmware does not know
+    #[error("frame {index} uses unknown encoding {encoding:#04x}")]
     UnknownEncoding {
         /// Index of the frame
         index: usize,
-        /// Encoding byte found
+        /// Encoding byte found: the mask's in the high nibble, the pixels' in the low
         encoding: u8,
     },
 
-    /// A frame record has a zero duration
-    #[error("frame {index} has a zero duration")]
-    ZeroDuration {
+    /// A frame's mask does not unpack
+    #[error("frame {index} has a malformed mask")]
+    BadMask {
         /// Index of the frame
         index: usize,
     },
@@ -137,35 +154,31 @@ pub enum DecodeError {
         index: usize,
     },
 
-    /// A frame's pixels do not match the header's size and layout
-    #[error(
-        "frame {index} unpacks to {actual} bytes, but the header's size and layout need {expected}"
-    )]
+    /// A QOI-like record does not unpack
+    #[error("frame {index} is QOI encoded but does not unpack cleanly")]
+    BadQoi {
+        /// Index of the frame
+        index: usize,
+    },
+
+    /// A frame does not have one pixel for each that its mask says changed
+    #[error("frame {index} unpacks to {actual} bytes, but its mask needs {expected}")]
     FrameLength {
         /// Index of the frame
         index: usize,
-        /// Bytes the header's size and layout need
+        /// Bytes the changed pixels need
         expected: usize,
         /// Bytes the frame unpacked to
         actual: usize,
     },
 
-    /// The header's file frame count disagrees with the records found
+    /// The header's frame count disagrees with the records found
     #[error("the frames chunk holds {found} records, the header declares {declared}")]
     FrameCount {
         /// Records the header declares
         declared: u32,
         /// Records found
         found: u32,
-    },
-
-    /// The header's display frame count disagrees with the record durations
-    #[error("the frames add up to {found} display frames, the header declares {declared}")]
-    DisplayFrames {
-        /// Display frames the header declares
-        declared: u32,
-        /// Display frames the records add up to
-        found: u64,
     },
 }
 
@@ -191,7 +204,7 @@ impl Animation {
         self.fps
     }
 
-    /// Frames in play order, as the file stores them
+    /// Frames in play order, with records that change nothing folded into the frame they hold
     pub fn frames(&self) -> &[Frame] {
         &self.frames
     }
@@ -222,6 +235,10 @@ fn u32_at(data: &[u8], at: usize) -> u32 {
 
 /// Decode a `.anim` file
 pub fn decode(data: &[u8]) -> Result<Animation, DecodeError> {
+    if data.starts_with(OLD_SIGNATURE) {
+        return Err(DecodeError::OldFormat);
+    }
+
     if data.len() < HEADER_LEN {
         return Err(DecodeError::Length {
             expected: HEADER_LEN as u64,
@@ -243,18 +260,18 @@ pub fn decode(data: &[u8]) -> Result<Animation, DecodeError> {
     let height = data[10];
     let layout =
         PixelLayout::from_id(data[11]).ok_or(DecodeError::UnknownLayout { id: data[11] })?;
-    let fps = data[12];
+    let fps = data[16];
 
     if fps == 0 {
         return Err(DecodeError::ZeroFps);
     }
 
-    let max_encoded_len = u16_at(data, 13);
-    let sections_len = u32_at(data, 16);
-    let frames_chunk_len = u32_at(data, 20);
-    let section_count = u32_at(data, 24);
-    let file_frame_count = u32_at(data, 28);
-    let display_frame_count = u32_at(data, 32);
+    let max_mask_bits = u16_at(data, 12);
+    let max_pixels_len = u16_at(data, 14);
+    let sections_len = u32_at(data, 18);
+    let frames_chunk_len = u32_at(data, 22);
+    let section_count = u32_at(data, 26);
+    let frame_count = u32_at(data, 30);
 
     let expected = HEADER_LEN as u64 + u64::from(sections_len) + u64::from(frames_chunk_len);
 
@@ -270,96 +287,134 @@ pub fn decode(data: &[u8]) -> Result<Animation, DecodeError> {
         height,
         layout,
     })?;
-    let frame_len = target.frame_len();
     let (sections, mut chunk) = data[HEADER_LEN..].split_at(sections_len as usize);
 
-    check_sections(sections, section_count, display_frame_count)?;
+    check_sections(sections, section_count, frame_count)?;
 
-    let mut frames = Vec::new();
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut canvas = vec![[0u8; 4]; target.pixels()];
     let mut index = 0;
 
     while !chunk.is_empty() {
-        let (header, rest) = chunk
-            .split_at_checked(FRAME_HEADER_LEN)
-            .ok_or(DecodeError::Truncated { index })?;
+        let truncated = DecodeError::Truncated { index };
+        let Some((header, rest)) = chunk.split_at_checked(FRAME_HEADER_LEN) else {
+            return Err(truncated);
+        };
         let encoding = header[0];
-        let duration = header[1];
-        let len = u16_at(header, 2);
+        let (mask_encoding, pixel_encoding) = (encoding >> 4, encoding & 0xF);
+        let mask_bits = u16_at(header, 1);
+        let len = u16_at(header, 3);
 
-        // The player reads every record into a buffer of the header's maximum
-        if len > max_encoded_len {
+        if !mask::is_known(mask_encoding) || pixel_encoding > PIXELS_QOI {
+            return Err(DecodeError::UnknownEncoding { index, encoding });
+        }
+
+        // The player sizes its mask buffer by the header's maximum
+        if mask_bits > max_mask_bits {
+            return Err(DecodeError::MaskTooLong {
+                index,
+                bits: mask_bits,
+                max: max_mask_bits,
+            });
+        }
+
+        // It lets raw pixels exceed theirs
+        if pixel_encoding != PIXELS_RAW && len > max_pixels_len {
             return Err(DecodeError::FrameTooLong {
                 index,
                 len,
-                max: max_encoded_len,
+                max: max_pixels_len,
             });
         }
 
-        let (record, rest) = rest
-            .split_at_checked(usize::from(len))
-            .ok_or(DecodeError::Truncated { index })?;
-
-        if duration == 0 {
-            return Err(DecodeError::ZeroDuration { index });
-        }
-
-        let pixels = match encoding {
-            ENCODING_RAW => record.to_vec(),
-            ENCODING_RLE => {
-                rle::decompress(record, layout.block_size()).ok_or(DecodeError::BadRle { index })?
-            }
-            encoding => return Err(DecodeError::UnknownEncoding { index, encoding }),
+        let Some((mask, rest)) = rest.split_at_checked(usize::from(mask_bits).div_ceil(8)) else {
+            return Err(truncated);
+        };
+        let Some((record, rest)) = rest.split_at_checked(usize::from(len)) else {
+            return Err(truncated);
         };
 
-        if pixels.len() != frame_len {
-            return Err(DecodeError::FrameLength {
-                index,
-                expected: frame_len,
-                actual: pixels.len(),
-            });
+        let mask = mask::decode(mask_encoding, mask, usize::from(mask_bits), canvas.len())
+            .ok_or(DecodeError::BadMask { index })?;
+        let changed = mask.iter().filter(|&&changed| changed).count();
+        let pixels = unpack_changed(layout, pixel_encoding, record, changed, index)?;
+        let places = canvas
+            .iter_mut()
+            .zip(&mask)
+            .filter(|(_, changed)| **changed);
+
+        for ((place, _), px) in places.zip(pixels) {
+            *place = px;
         }
 
-        frames.push(Frame::repeated(pixels, u32::from(duration)));
+        match frames.last_mut() {
+            Some(last) if changed == 0 => *last = last.clone().with_repeats(last.repeats() + 1),
+            _ => frames.push(Frame::new(layout.pack_rgba(canvas.as_flattened()))),
+        }
+
         chunk = rest;
         index += 1;
     }
 
-    let animation = Animation {
+    let found = u32::try_from(index).unwrap_or(u32::MAX);
+
+    if found != frame_count {
+        return Err(DecodeError::FrameCount {
+            declared: frame_count,
+            found,
+        });
+    }
+
+    Ok(Animation {
         target,
         fps,
         frames,
+    })
+}
+
+/// Unpack a record of `changed` pixels to RGBA; `Gray4` may add one of padding
+fn unpack_changed(
+    layout: PixelLayout,
+    encoding: u8,
+    record: &[u8],
+    changed: usize,
+    index: usize,
+) -> Result<Vec<[u8; 4]>, DecodeError> {
+    let expected = layout.packed_len(changed);
+    let check = |actual| {
+        if actual == expected {
+            Ok(())
+        } else {
+            Err(DecodeError::FrameLength {
+                index,
+                expected,
+                actual,
+            })
+        }
     };
 
-    let found = u32::try_from(animation.frames.len()).unwrap_or(u32::MAX);
-
-    if found != file_frame_count {
-        return Err(DecodeError::FrameCount {
-            declared: file_frame_count,
-            found,
-        });
+    if encoding == PIXELS_QOI {
+        let pixels = qoi::decompress(record, changed).ok_or(DecodeError::BadQoi { index })?;
+        check(layout.packed_len(pixels.len()))?;
+        return Ok(pixels);
     }
 
-    let found = animation.display_frames();
+    let packed = match encoding {
+        PIXELS_RLE => {
+            rle::decompress(record, layout.block_size()).ok_or(DecodeError::BadRle { index })?
+        }
+        _ => record.to_vec(),
+    };
+    check(packed.len())?;
 
-    if found != u64::from(display_frame_count) {
-        return Err(DecodeError::DisplayFrames {
-            declared: display_frame_count,
-            found,
-        });
-    }
-
-    Ok(animation)
+    Ok(layout.unpack_rgba(&packed))
 }
 
 /// The checks the firmware makes on the sections chunk before it plays a file
 ///
 /// Only the first section is examined in full: it must be the `default` section covering
-/// every display frame from the start of the frames chunk. The rest are counted and skipped.
-fn check_sections(
-    sections: &[u8],
-    declared: u32,
-    display_frame_count: u32,
-) -> Result<(), DecodeError> {
+/// every frame from the start of the frames chunk. The rest are counted and skipped.
+fn check_sections(sections: &[u8], declared: u32, frame_count: u32) -> Result<(), DecodeError> {
     if declared == 0 {
         return Err(DecodeError::NoSections);
     }
@@ -386,7 +441,7 @@ fn check_sections(
     let start = u32_at(sections, 0);
     let end = u32_at(sections, 4);
     let frame_offs = u32_at(sections, 8);
-    let last = display_frame_count.wrapping_sub(1);
+    let last = frame_count.wrapping_sub(1);
     let expected_offs = (HEADER_LEN + sections.len()) as u32;
 
     if name(0) != DEFAULT_SECTION.as_bytes()
@@ -436,7 +491,7 @@ mod tests {
         let t = target(3, 1, PixelLayout::Bgr888);
         let frames = [
             Frame::new([1, 2, 3, 4, 5, 6, 7, 8, 9]),
-            Frame::repeated([9; 9], 3),
+            Frame::repeated([9, 90, 200, 9, 90, 200, 9, 90, 200], 3),
         ];
 
         encode(t, 30, &frames).unwrap()
@@ -458,12 +513,15 @@ mod tests {
         assert_eq!(anim.display_frames(), 4);
 
         assert_eq!(anim.frames()[0], Frame::new([1, 2, 3, 4, 5, 6, 7, 8, 9]));
-        assert_eq!(anim.frames()[1], Frame::repeated([9; 9], 3));
+        assert_eq!(
+            anim.frames()[1],
+            Frame::repeated([9, 90, 200, 9, 90, 200, 9, 90, 200], 3)
+        );
         assert_eq!(anim.encode().unwrap(), sample());
     }
 
     #[test]
-    fn merged_and_split_runs_come_back_as_the_file_stores_them() {
+    fn merged_runs_come_back_as_one_frame() {
         let t = target(1, 2, PixelLayout::Gray4);
         let a = [0x12];
         let b = [0x56];
@@ -478,10 +536,9 @@ mod tests {
         assert_eq!(
             anim.frames(),
             [
-                Frame::repeated(a, 255),
-                Frame::repeated(a, 145),
+                Frame::repeated(a, 400),
                 Frame::repeated(b, 2),
-                Frame::new(a),
+                Frame::new(a)
             ]
         );
         assert_eq!(anim.display_frames(), 403);
@@ -493,11 +550,16 @@ mod tests {
     }
 
     #[test]
+    fn names_the_old_format() {
+        assert!(matches!(corrupt(7, b'0'), DecodeError::OldFormat));
+    }
+
+    #[test]
     fn rejects_input_too_short_for_a_header() {
         assert!(matches!(
             decode(b"bicycle"),
             Err(DecodeError::Length {
-                expected: 36,
+                expected: 34,
                 actual: 7
             })
         ));
@@ -547,25 +609,37 @@ mod tests {
 
     #[test]
     fn rejects_zero_fps() {
-        assert!(matches!(corrupt(12, 0), DecodeError::ZeroFps));
+        assert!(matches!(corrupt(16, 0), DecodeError::ZeroFps));
     }
 
     #[test]
     fn rejects_an_unknown_frame_encoding() {
-        assert!(matches!(
-            corrupt(FIRST, 2),
-            DecodeError::UnknownEncoding {
-                index: 0,
-                encoding: 2
-            }
-        ));
+        for encoding in [0x13, 0x50] {
+            assert!(matches!(
+                corrupt(FIRST, encoding),
+                DecodeError::UnknownEncoding { index: 0, encoding: e } if e == encoding
+            ));
+        }
     }
 
     #[test]
-    fn rejects_a_zero_duration() {
+    fn rejects_a_mask_with_the_wrong_length() {
         assert!(matches!(
-            corrupt(FIRST + 1, 0),
-            DecodeError::ZeroDuration { index: 0 }
+            corrupt(FIRST + 1, 1),
+            DecodeError::MaskTooLong {
+                index: 0,
+                bits: 1,
+                max: 0
+            }
+        ));
+
+        let mut data = sample();
+        data[12] = 1;
+        data[FIRST + 1] = 1;
+
+        assert!(matches!(
+            decode(&data),
+            Err(DecodeError::BadMask { index: 0 })
         ));
     }
 
@@ -573,8 +647,8 @@ mod tests {
     fn rejects_a_record_whose_length_runs_past_the_chunk() {
         let mut data = sample();
         // Lengthen the header's maximum too, so only the chunk end is in the way
-        data[13] = 200;
-        data[SECOND + 2] = 200;
+        data[14] = 200;
+        data[SECOND + 3] = 200;
 
         assert!(matches!(
             decode(&data),
@@ -584,7 +658,7 @@ mod tests {
 
     #[test]
     fn rejects_a_zero_count_rle_opcode() {
-        assert_eq!(sample()[SECOND], ENCODING_RLE);
+        assert_eq!(sample()[SECOND], 0x10 | PIXELS_RLE);
         assert!(matches!(
             corrupt(SECOND + FRAME_HEADER_LEN, 0),
             DecodeError::BadRle { index: 1 }
@@ -613,14 +687,15 @@ mod tests {
 
     #[test]
     fn rejects_a_frame_longer_than_the_header_allows() {
-        // The first record is 9 raw bytes and the second packs down to 4
-        assert_eq!(&sample()[13..15], &9u16.to_le_bytes());
+        // The first record is 9 raw bytes, which the firmware does not hold to the maximum,
+        // and the second packs down to 4
+        assert_eq!(&sample()[14..16], &9u16.to_le_bytes());
         assert!(matches!(
-            corrupt(13, 8),
+            corrupt(14, 3),
             DecodeError::FrameTooLong {
-                index: 0,
-                len: 9,
-                max: 8
+                index: 1,
+                len: 4,
+                max: 3
             }
         ));
     }
@@ -628,21 +703,21 @@ mod tests {
     #[test]
     fn accepts_a_max_encoded_length_larger_than_any_frame_as_the_firmware_does() {
         let mut data = sample();
-        data[13..15].copy_from_slice(&200u16.to_le_bytes());
+        data[14..16].copy_from_slice(&200u16.to_le_bytes());
 
         assert_eq!(decode(&data).unwrap(), decode(&sample()).unwrap());
     }
 
     #[test]
     fn rejects_a_zero_section_count() {
-        assert!(matches!(corrupt(24, 0), DecodeError::NoSections));
+        assert!(matches!(corrupt(26, 0), DecodeError::NoSections));
     }
 
     #[test]
     fn rejects_a_sections_chunk_too_short_for_a_section() {
         let sample = sample();
         let mut data = sample[..HEADER_LEN].to_vec();
-        data[16..20].copy_from_slice(&1u32.to_le_bytes());
+        data[18..22].copy_from_slice(&1u32.to_le_bytes());
         data.push(0);
         data.extend_from_slice(&sample[FIRST..]);
 
@@ -662,14 +737,14 @@ mod tests {
 
     #[test]
     fn rejects_a_first_section_that_is_not_the_default_one() {
-        let name = HEADER_LEN + 13;
+        let name = HEADER_LEN + 12;
         let error = corrupt(name, b'D');
 
         assert!(matches!(&error, DecodeError::DefaultSection { name, .. } if name == "Default"));
         assert_eq!(
             error.to_string(),
-            "the first section is \"Default\" over display frames 0..=3 at offset 57, \
-             but the default section must cover 0..=3 at offset 57"
+            "the first section is \"Default\" over display frames 0..=3 at offset 54, \
+             but the default section must cover 0..=3 at offset 54"
         );
     }
 
@@ -697,14 +772,13 @@ mod tests {
         extra.extend(0u32.to_le_bytes());
         extra.extend(3u32.to_le_bytes());
         extra.extend(((FIRST + extra_len) as u32).to_le_bytes());
-        extra.push(1);
         extra.extend_from_slice(b"extra\0");
 
         let mut data = sample[..FIRST].to_vec();
         data.extend_from_slice(&extra);
         data.extend_from_slice(&sample[FIRST..]);
-        data[16..20].copy_from_slice(&((SECTION_LEN + extra.len()) as u32).to_le_bytes());
-        data[24..28].copy_from_slice(&count.to_le_bytes());
+        data[18..22].copy_from_slice(&((SECTION_LEN + extra.len()) as u32).to_le_bytes());
+        data[26..30].copy_from_slice(&count.to_le_bytes());
         // The default section's frame offset moves with the longer chunk
         data[HEADER_LEN + 8..HEADER_LEN + 12]
             .copy_from_slice(&((FIRST + extra.len()) as u32).to_le_bytes());
@@ -730,25 +804,14 @@ mod tests {
 
     #[test]
     fn rejects_a_frame_count_that_disagrees_with_the_records() {
-        assert!(matches!(
-            corrupt(28, 3),
-            DecodeError::FrameCount {
-                declared: 3,
-                found: 2
-            }
-        ));
-    }
-
-    #[test]
-    fn rejects_a_display_frame_count_that_disagrees_with_the_durations() {
         let mut data = sample();
-        // Move the default section's end with it, so only the durations disagree
-        data[32] = 5;
+        // Move the default section's end with it, so only the records disagree
+        data[30] = 5;
         data[HEADER_LEN + 4] = 4;
 
         assert!(matches!(
             decode(&data),
-            Err(DecodeError::DisplayFrames {
+            Err(DecodeError::FrameCount {
                 declared: 5,
                 found: 4
             })

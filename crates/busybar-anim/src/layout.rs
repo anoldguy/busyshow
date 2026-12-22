@@ -40,8 +40,11 @@ impl PixelLayout {
     }
 
     pub(crate) fn frame_len(self, width: u8, height: u8) -> usize {
-        let pixels = usize::from(width) * usize::from(height);
+        self.packed_len(usize::from(width) * usize::from(height))
+    }
 
+    /// Bytes that `pixels` packed pixels take up
+    pub(crate) fn packed_len(self, pixels: usize) -> usize {
         match self {
             Self::Bgr888 => pixels * 3,
             Self::Gray4 => pixels.div_ceil(2),
@@ -78,6 +81,29 @@ impl PixelLayout {
             Self::Gray4 => rgba
                 .chunks(8)
                 .map(|pair| (pair[0] & 0xF0) | pair.get(4).map_or(0, |r| r >> 4))
+                .collect(),
+        }
+    }
+
+    /// Inverse of [`PixelLayout::pack_rgba`]; an odd last `Gray4` pixel comes with its padding
+    pub(crate) fn unpack_rgba(self, packed: &[u8]) -> Vec<[u8; 4]> {
+        match self {
+            Self::Bgr888 => packed
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|&[b, g, r]| [r, g, b, 255])
+                .collect(),
+            Self::Bgra8888 => packed
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&[b, g, r, a]| [r, g, b, a])
+                .collect(),
+            Self::Gray4 => packed
+                .iter()
+                .flat_map(|&pair| [pair & 0xF0, pair << 4])
+                .map(|l| [l, l, l, 255])
                 .collect(),
         }
     }

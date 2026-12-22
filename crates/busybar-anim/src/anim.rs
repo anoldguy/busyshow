@@ -1,17 +1,21 @@
 //! The `.anim` container as written by the firmware's `seq2anim.py`
 
-use crate::layout::Target;
-use crate::rle;
+use crate::layout::{PixelLayout, Target};
+use crate::{mask, qoi, rle};
 
-pub(crate) const SIGNATURE: &[u8; 8] = b"bicycle0";
-pub(crate) const HEADER_LEN: usize = 36;
+/// Played by firmware 1.3 and later; the `bicycle0` before it is a different format
+pub(crate) const SIGNATURE: &[u8; 8] = b"bicycle1";
+pub(crate) const HEADER_LEN: usize = 34;
 pub(crate) const DEFAULT_SECTION: &str = "default";
 /// The fields before a section's NUL-terminated name
-pub(crate) const SECTION_FIXED_LEN: usize = 4 + 4 + 4 + 1;
+pub(crate) const SECTION_FIXED_LEN: usize = 4 + 4 + 4;
 pub(crate) const SECTION_LEN: usize = SECTION_FIXED_LEN + DEFAULT_SECTION.len() + 1;
-pub(crate) const FRAME_HEADER_LEN: usize = 4;
-pub(crate) const ENCODING_RAW: u8 = 0;
-pub(crate) const ENCODING_RLE: u8 = 1;
+pub(crate) const FRAME_HEADER_LEN: usize = 5;
+pub(crate) const PIXELS_RAW: u8 = 0;
+pub(crate) const PIXELS_RLE: u8 = 1;
+pub(crate) const PIXELS_QOI: u8 = 2;
+/// Record of a frame with no changed pixels, which holds the previous one
+const HOLD_RECORD: [u8; FRAME_HEADER_LEN] = [0; FRAME_HEADER_LEN];
 
 /// One packed frame and the number of display frames it is held for
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,10 +85,10 @@ pub enum EncodeError {
         actual: usize,
     },
 
-    /// A frame record does not fit its 16-bit length field
+    /// A frame's pixels do not fit their 16-bit length field
     #[error("an encoded frame is {len} bytes, the format allows at most 65535")]
     FrameTooLong {
-        /// Bytes the record needs
+        /// Bytes the pixels need
         len: usize,
     },
 
@@ -153,15 +157,25 @@ pub fn encode(target: Target, fps: u8, frames: &[Frame]) -> Result<Vec<u8>, Enco
         count: display_frames,
     })?;
 
+    // Every display frame takes a record, so a hopelessly long hold is caught before it is
+    // written out
+    let shortest_chunk = u64::from(display_frames) * FRAME_HEADER_LEN as u64;
+
+    if shortest_chunk > u64::from(u32::MAX) {
+        return Err(EncodeError::FramesChunkTooLong {
+            len: usize::try_from(shortest_chunk).unwrap_or(usize::MAX),
+        });
+    }
+
     let expected = target.frame_len();
 
     // The header and section need counts from the loop, so leave room for them and fill the
     // gap in once the records are written
     let mut out = vec![0u8; HEADER_LEN + SECTION_LEN];
 
-    let mut record_count: u32 = 0;
-    let mut max_encoded_len: u16 = 0;
-    let mut last: Option<(usize, &[u8])> = None;
+    let mut max_mask_bits: u16 = 0;
+    let mut max_pixels_len: u16 = 0;
+    let mut last: Option<Vec<[u8; 4]>> = None;
 
     for (index, frame) in frames.iter().enumerate() {
         if frame.pixels.len() != expected {
@@ -172,46 +186,34 @@ pub fn encode(target: Target, fps: u8, frames: &[Frame]) -> Result<Vec<u8>, Enco
             });
         }
 
-        let mut remaining = frame.repeats;
-
-        if let Some((at, pixels)) = last
-            && pixels == frame.pixels.as_slice()
-        {
-            let extend = remaining.min(u32::from(u8::MAX - out[at]));
-            out[at] += extend as u8;
-            remaining -= extend;
-        }
-
-        // Zero repeats, or the previous record took them all. Treat the frame as if it
-        // were never listed: keep `last` so its neighbors still merge, and skip the
-        // length bookkeeping for a frame that never reaches the file
-        if remaining == 0 {
+        // Treat the frame as if it were never listed: the next one builds on `last`, and
+        // there is no length bookkeeping for a frame that never reaches the file
+        if frame.repeats == 0 {
             continue;
         }
 
-        let compressed = rle::compress(&frame.pixels, target.layout().block_size());
-        let (encoding, data) = if compressed.len() < frame.pixels.len() {
-            (ENCODING_RLE, compressed.as_slice())
-        } else {
-            (ENCODING_RAW, frame.pixels.as_slice())
-        };
+        let pixels = target.layout().unpack_rgba(&frame.pixels);
+        let (changed, mask) = changes(&pixels, last.as_deref());
+        let mask = mask::encode(&mask);
+        let mask_bits = u16::try_from(mask.bits).expect("255x255 pixels fit in 16 bits");
+        let (encoding, data) = pack_changed(target.layout(), &changed, last.is_some());
         let len =
             u16::try_from(data.len()).map_err(|_| EncodeError::FrameTooLong { len: data.len() })?;
-        max_encoded_len = max_encoded_len.max(len);
 
-        // A duration byte holds 255, so longer holds take a record apiece
-        while remaining > 0 {
-            let duration = remaining.min(u32::from(u8::MAX)) as u8;
+        max_mask_bits = max_mask_bits.max(mask_bits);
+        max_pixels_len = max_pixels_len.max(len);
 
-            out.push(encoding);
-            last = Some((out.len(), frame.pixels.as_slice()));
-            out.push(duration);
-            out.extend(len.to_le_bytes());
-            out.extend_from_slice(data);
+        out.push(mask.encoding << 4 | encoding);
+        out.extend(mask_bits.to_le_bytes());
+        out.extend(len.to_le_bytes());
+        out.extend(mask.data);
+        out.extend(data);
 
-            record_count += 1;
-            remaining -= u32::from(duration);
+        for _ in 1..frame.repeats {
+            out.extend(HOLD_RECORD);
         }
+
+        last = Some(pixels);
     }
 
     let frames_chunk_len = out.len() - HEADER_LEN - SECTION_LEN;
@@ -219,9 +221,6 @@ pub fn encode(target: Target, fps: u8, frames: &[Frame]) -> Result<Vec<u8>, Enco
         u32::try_from(frames_chunk_len).map_err(|_| EncodeError::FramesChunkTooLong {
             len: frames_chunk_len,
         })?;
-    // At least one frame has a non-zero repeat, and the first such frame finds nothing to
-    // merge into, so a first record is always there
-    let first_duration = out[HEADER_LEN + SECTION_LEN + 1];
 
     let mut head = Vec::with_capacity(HEADER_LEN + SECTION_LEN);
     head.extend_from_slice(SIGNATURE);
@@ -229,21 +228,19 @@ pub fn encode(target: Target, fps: u8, frames: &[Frame]) -> Result<Vec<u8>, Enco
     head.push(target.width());
     head.push(target.height());
     head.push(target.layout().id());
+    head.extend(max_mask_bits.to_le_bytes());
+    head.extend(max_pixels_len.to_le_bytes());
     head.push(fps);
-    head.extend(max_encoded_len.to_le_bytes());
     head.push(0);
     head.extend((SECTION_LEN as u32).to_le_bytes());
     head.extend(frames_chunk_len.to_le_bytes());
     head.extend(1u32.to_le_bytes());
-    head.extend(record_count.to_le_bytes());
     head.extend(display_frames.to_le_bytes());
     debug_assert_eq!(head.len(), HEADER_LEN);
 
     head.extend(0u32.to_le_bytes());
     head.extend((display_frames - 1).to_le_bytes());
     head.extend(((HEADER_LEN + SECTION_LEN) as u32).to_le_bytes());
-    // The section's duration override, which the reference sets to its first record's
-    head.push(first_duration);
     head.extend_from_slice(DEFAULT_SECTION.as_bytes());
     head.push(0);
     debug_assert_eq!(head.len(), HEADER_LEN + SECTION_LEN);
@@ -251,6 +248,42 @@ pub fn encode(target: Target, fps: u8, frames: &[Frame]) -> Result<Vec<u8>, Enco
     out[..head.len()].copy_from_slice(&head);
 
     Ok(out)
+}
+
+/// The pixels that differ from `last` and a mask of where they are, or every pixel when
+/// there is no frame to build on
+fn changes(pixels: &[[u8; 4]], last: Option<&[[u8; 4]]>) -> (Vec<[u8; 4]>, Vec<bool>) {
+    let Some(last) = last else {
+        return (pixels.to_vec(), vec![true; pixels.len()]);
+    };
+    let mask: Vec<bool> = pixels
+        .iter()
+        .zip(last)
+        .map(|(new, old)| new != old)
+        .collect();
+    let changed = pixels
+        .iter()
+        .zip(&mask)
+        .filter_map(|(&px, &changed)| changed.then_some(px))
+        .collect();
+
+    (changed, mask)
+}
+
+/// Pack pixels in the smallest encoding, the earliest on a tie
+///
+/// The firmware can read QOI anywhere, but the reference encoder keeps it out of the first
+/// frame and of `Gray4`.
+fn pack_changed(layout: PixelLayout, changed: &[[u8; 4]], has_last: bool) -> (u8, Vec<u8>) {
+    let raw = layout.pack_rgba(changed.as_flattened());
+    let rle = rle::compress(&raw, layout.block_size());
+    let qoi = (has_last && layout != PixelLayout::Gray4).then(|| qoi::compress(changed));
+
+    [(PIXELS_RAW, raw), (PIXELS_RLE, rle)]
+        .into_iter()
+        .chain(qoi.map(|data| (PIXELS_QOI, data)))
+        .min_by_key(|(_, data)| data.len())
+        .expect("raw is always there")
 }
 
 #[cfg(test)]
@@ -423,22 +456,41 @@ mod tests {
     }
 
     #[test]
-    fn splits_runs_of_identical_frames_at_255_and_overrides_the_default_section_duration() {
+    fn a_held_frame_repeats_as_empty_records() {
         let t = target(1, 2, PixelLayout::Gray4);
-        let frames = vec![Frame::new([0x10]); 300];
-        let out = encode(t, 10, &frames).unwrap();
+        let out = encode(t, 10, &[Frame::repeated([0x10], 300)]).unwrap();
+        let records = &out[HEADER_LEN + SECTION_LEN..];
 
-        let file_frame_count = u32::from_le_bytes(out[28..32].try_into().unwrap());
-        let display_frame_count = u32::from_le_bytes(out[32..36].try_into().unwrap());
+        assert_eq!(&out[30..34], &300u32.to_le_bytes(), "frame count");
+        // Every pixel changes in the first frame, and none after it
+        assert_eq!(records[..6], [0x10, 0, 0, 1, 0, 0x10]);
+        assert_eq!(records[6..], [0; 299 * FRAME_HEADER_LEN]);
+    }
 
-        assert_eq!((file_frame_count, display_frame_count), (2, 300));
-        assert_eq!(out[HEADER_LEN + 12], 255);
+    #[test]
+    fn a_frame_stores_only_the_pixels_that_changed() {
+        let t = target(40, 1, PixelLayout::Bgr888);
+        let first = [7; 120];
+        let mut second = first;
+        second[..3].copy_from_slice(&[100, 150, 200]);
+        let out = encode(t, 10, &[Frame::new(first), Frame::new(second)]).unwrap();
 
-        let frames_chunk = &out[HEADER_LEN + SECTION_LEN..];
-        let first_len = usize::from(u16::from_le_bytes([frames_chunk[2], frames_chunk[3]]));
+        // One white pixel then 39 black: 001, 111 00100111. The pixel itself is raw
+        assert_eq!(
+            out[out.len() - 10..],
+            [0x30, 14, 0, 3, 0, 0b0011_1100, 0b1001_1100, 100, 150, 200]
+        );
+        assert_eq!(&out[12..14], &[14, 0], "max mask bits");
+    }
 
-        assert_eq!(frames_chunk[1], 255);
-        assert_eq!(frames_chunk[FRAME_HEADER_LEN + first_len + 1], 45);
+    #[test]
+    fn rejects_a_hold_too_long_for_the_frames_chunk() {
+        let t = target(1, 1, PixelLayout::Bgr888);
+
+        assert!(matches!(
+            encode(t, 1, &[Frame::repeated([0; 3], u32::MAX)]),
+            Err(EncodeError::FramesChunkTooLong { .. })
+        ));
     }
 
     #[test]
@@ -468,21 +520,21 @@ mod tests {
         let t = target(2, 1, PixelLayout::Bgr888);
         let out = encode(t, 30, &[Frame::new([1, 2, 3, 4, 5, 6])]).unwrap();
 
-        assert_eq!(&out[..8], b"bicycle0");
+        assert_eq!(&out[..8], b"bicycle1");
         assert_eq!(out[8], 0, "flags");
         assert_eq!(&out[9..11], &[2, 1], "width, height");
         assert_eq!(out[11], 0, "bgr888");
-        assert_eq!(out[12], 30, "fps");
-        assert_eq!(&out[13..15], &[6, 0], "max encoded frame len");
-        assert_eq!(out[15], 0, "unused");
-        assert_eq!(&out[16..20], &(SECTION_LEN as u32).to_le_bytes());
-        assert_eq!(&out[20..24], &10u32.to_le_bytes(), "frames chunk len");
-        assert_eq!(&out[24..28], &1u32.to_le_bytes(), "section count");
-        assert_eq!(&out[28..32], &1u32.to_le_bytes(), "file frames");
-        assert_eq!(&out[32..36], &1u32.to_le_bytes(), "display frames");
+        assert_eq!(&out[12..14], &[0, 0], "max mask bits");
+        assert_eq!(&out[14..16], &[6, 0], "max pixels len");
+        assert_eq!(out[16], 30, "fps");
+        assert_eq!(out[17], 0, "unused");
+        assert_eq!(&out[18..22], &(SECTION_LEN as u32).to_le_bytes());
+        assert_eq!(&out[22..26], &11u32.to_le_bytes(), "frames chunk len");
+        assert_eq!(&out[26..30], &1u32.to_le_bytes(), "section count");
+        assert_eq!(&out[30..34], &1u32.to_le_bytes(), "frame count");
         assert_eq!(
             &out[HEADER_LEN + SECTION_LEN..],
-            &[0, 1, 6, 0, 1, 2, 3, 4, 5, 6]
+            &[0x10, 0, 0, 6, 0, 1, 2, 3, 4, 5, 6]
         );
     }
 
@@ -498,8 +550,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(&out[28..32], &1u32.to_le_bytes(), "one record");
-        assert_eq!(out[HEADER_LEN + SECTION_LEN + 1], 2, "durations merged");
+        assert_eq!(out, encode(t, 10, &[Frame::repeated(a, 2)]).unwrap());
     }
 
     #[test]
@@ -539,20 +590,24 @@ mod tests {
     }
 
     #[test]
-    fn a_merge_fills_the_last_record_before_splitting_the_rest() {
+    fn equal_neighbors_come_back_as_one_held_frame() {
         let t = target(1, 2, PixelLayout::Gray4);
         let a = [0x12];
         let frames = [Frame::repeated(a, 300), Frame::repeated(a, 500)];
         let anim = crate::decode::decode(&encode(t, 10, &frames).unwrap()).unwrap();
-        let got: Vec<u32> = anim.frames().iter().map(Frame::repeats).collect();
 
-        assert_eq!(got, [255, 255, 255, 35]);
+        assert_eq!(anim.frames(), [Frame::repeated(a, 800)]);
     }
 
     #[test]
     fn packs_a_compressible_animation_into_run_opcodes() {
         let frames: Vec<Frame> = (0..100u8)
-            .map(|v| Frame::new(vec![v; Target::BACK.frame_len()]))
+            .map(|v| {
+                Frame::new(vec![
+                    if v % 2 == 0 { 0x11 } else { 0x22 };
+                    Target::BACK.frame_len()
+                ])
+            })
             .collect();
         let out = encode(Target::BACK, 10, &frames).unwrap();
 

@@ -21,7 +21,7 @@
 //! }
 //!
 //! let anim = encode(Target::FRONT, 30, &frames)?;
-//! assert!(anim.starts_with(b"bicycle0"));
+//! assert!(anim.starts_with(b"bicycle1"));
 //! # Ok::<(), busybar_anim::EncodeError>(())
 //! ```
 
@@ -33,6 +33,8 @@ mod anim;
 mod convert;
 mod decode;
 mod layout;
+mod mask;
+mod qoi;
 mod rle;
 mod timing;
 
